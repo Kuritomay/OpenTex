@@ -30,8 +30,9 @@ Guía para crear, importar y exportar flashcards en OpenTex (pestaña **Flashcar
 
 ## 2. Importar y exportar
 
-En la pestaña **Flashcards**, la barra superior ofrece dos acciones:
+En la pestaña **Flashcards**, la barra superior ofrece estas acciones:
 
+- **Pegar JSON** (icono `<>`) → abre un editor con validación y vista previa; permite guardar tarjetas desde un objeto, una lista o el formato de OpenTex.
 - **Importar flashcards** (icono descarga) → selector de archivo `*/*`.
 - **Exportar flashcards** (icono subida) → se crea un ZIP llamado `opentex-flashcards.zip`.
 
@@ -45,11 +46,25 @@ Acepta dos formatos:
 - Un **JSON plano** con el esquema de abajo.
 - Un **ZIP** (se detecta por la firma `PK`) que contenga `flashcards.json` en la raíz y, opcionalmente, sus imágenes.
 
-Al importar:
+Al importar un archivo:
 - Los mazos se crean por nombre; si ya existe un mazo con el mismo nombre, **las tarjetas se añaden a él** (importación aditiva: reimportar **duplica** tarjetas).
 - Nombre de mazo en blanco → se usa `General`.
 - Si una tarjeta incluye `source` con `uri` y ese documento ya está en la biblioteca, la tarjeta queda enlazada a él (y se usa `document` por nombre como respaldo).
-- El importador valida: el campo `format` debe ser `opentex-flashcards` y `version ≤ 1`; si el archivo no contiene tarjetas, se rechaza.
+- Si se incluye `format`, debe ser `opentex-flashcards` y `version ≤ 1`; si el archivo no contiene tarjetas, se rechaza.
+
+### Pegar JSON directamente
+
+El editor permite pegar cualquiera de estas formas:
+
+```json
+{"front":"¿Qué es una célula?","back":"La unidad básica de los seres vivos."}
+```
+
+```json
+[{"front":"¿Qué es una célula?","back":"La unidad básica de los seres vivos."}]
+```
+
+También acepta el objeto exportado por OpenTex con `format`, `version` y `decks`. El editor muestra errores de estructura y una vista previa antes de guardar. Para opción múltiple, usa `options` y `correct`; para fórmulas, `frontLatex` y `backLatex`.
 
 ## 3. Esquema del archivo de importación
 
@@ -154,7 +169,7 @@ REGLAS OBLIGATORIAS:
 
 Después de obtener el JSON:
 1. Guárdalo como `flashcards.json` (solo), o **empaquétalo en un ZIP** (`zip flashcards.zip flashcards.json`) cuando haya imágenes.
-2. En OpenTex: pestaña **Flashcards** → icono **Importar** → selecciona el `.json` (o `.zip`).
+2. En OpenTex: pestaña **Flashcards** → **Pegar JSON** para pegarlo y previsualizarlo, o **Importar** para seleccionar el `.json` (o `.zip`).
 3. Compruébalo con **Repasar todo el mazo**.
 
 ## 5. Limitaciones conocidas

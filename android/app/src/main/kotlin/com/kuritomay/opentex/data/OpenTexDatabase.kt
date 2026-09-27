@@ -45,6 +45,7 @@ data class DocumentEntity(
     val thumbnailPath: String? = null,
     val alias: String? = null,
     val isPinned: Boolean = false,
+    val libraryVisible: Boolean = true,
     val lastOpenedAt: Long = 0,
     val createdAt: Long = System.currentTimeMillis(),
 )
@@ -186,10 +187,11 @@ data class AlbumWithDocuments(
 
 @Dao
 interface OpenTexDao {
-    @Query("SELECT * FROM documents ORDER BY isPinned DESC, createdAt DESC") fun observeDocuments(): Flow<List<DocumentEntity>>
-    @Query("SELECT * FROM documents WHERE lastOpenedAt > 0 ORDER BY lastOpenedAt DESC LIMIT :limit") fun observeRecent(limit: Int = 24): Flow<List<DocumentEntity>>
+    @Query("SELECT * FROM documents WHERE libraryVisible = 1 ORDER BY isPinned DESC, lastOpenedAt DESC, createdAt DESC") fun observeDocuments(): Flow<List<DocumentEntity>>
+    @Query("SELECT * FROM documents WHERE libraryVisible = 1 AND lastOpenedAt > 0 ORDER BY lastOpenedAt DESC LIMIT :limit") fun observeRecent(limit: Int = 24): Flow<List<DocumentEntity>>
     @Query("SELECT * FROM documents WHERE id = :id") suspend fun document(id: Long): DocumentEntity?
     @Query("SELECT * FROM albums ORDER BY createdAt DESC") fun observeAlbums(): Flow<List<AlbumEntity>>
+    @Query("SELECT * FROM albums WHERE name = :name LIMIT 1") suspend fun findAlbum(name: String): AlbumEntity?
     @Query("SELECT albums.id, albums.name, albums.coverPath, COUNT(document_albums.documentId) AS documentCount FROM albums LEFT JOIN document_albums ON albums.id = document_albums.albumId GROUP BY albums.id ORDER BY albums.createdAt DESC") fun observeAlbumSummaries(): Flow<List<AlbumWithDocuments>>
     @Query("SELECT documents.* FROM documents INNER JOIN document_albums ON documents.id = document_albums.documentId WHERE document_albums.albumId = :albumId ORDER BY document_albums.position, documents.name") fun observeAlbumDocuments(albumId: Long): Flow<List<DocumentEntity>>
     @Query("SELECT * FROM open_tabs ORDER BY position, lastActiveAt DESC") fun observeTabs(): Flow<List<OpenTabEntity>>
@@ -227,11 +229,12 @@ interface OpenTexDao {
     @Query("UPDATE flashcards SET reviewCount = reviewCount + 1, lastRating = :rating, lastReviewedAt = :at, ease = :ease, intervalDays = :intervalDays, dueAt = :dueAt, reps = :reps, updatedAt = :at WHERE id = :id") suspend fun rateFlashcard(id: Long, rating: String, at: Long, ease: Float, intervalDays: Int, dueAt: Long, reps: Int)
     @Query("UPDATE documents SET isPinned = :pinned WHERE id = :id") suspend fun setPinned(id: Long, pinned: Boolean)
     @Query("UPDATE documents SET alias = :alias WHERE id = :id") suspend fun setAlias(id: Long, alias: String?)
+    @Query("UPDATE documents SET libraryVisible = :visible WHERE id = :id") suspend fun setLibraryVisible(id: Long, visible: Boolean)
     @Query("DELETE FROM open_tabs WHERE documentId = :documentId") suspend fun deleteTabsForDocument(documentId: Long)
     @Query("DELETE FROM documents WHERE id = :id") suspend fun deleteDocument(id: Long)
 }
 
-@Database(entities = [DocumentEntity::class, AlbumEntity::class, DocumentAlbumEntity::class, AnnotationEntity::class, CaptureEntity::class, NoteEntity::class, FlashcardDeckEntity::class, FlashcardEntity::class, OpenTabEntity::class], version = 8, exportSchema = true)
+@Database(entities = [DocumentEntity::class, AlbumEntity::class, DocumentAlbumEntity::class, AnnotationEntity::class, CaptureEntity::class, NoteEntity::class, FlashcardDeckEntity::class, FlashcardEntity::class, OpenTabEntity::class], version = 9, exportSchema = true)
 abstract class OpenTexDatabase : RoomDatabase() {
     abstract fun dao(): OpenTexDao
     companion object {
@@ -279,7 +282,12 @@ abstract class OpenTexDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE flashcards ADD COLUMN reps INTEGER NOT NULL DEFAULT 0")
             }
         }
-        fun create(context: Context): OpenTexDatabase = Room.databaseBuilder(context, OpenTexDatabase::class.java, "opentex.db").addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8).build()
+        private val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE documents ADD COLUMN libraryVisible INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+        fun create(context: Context): OpenTexDatabase = Room.databaseBuilder(context, OpenTexDatabase::class.java, "opentex.db").addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9).build()
     }
 }
 
@@ -349,17 +357,26 @@ class DocumentRepository(private val context: Context, private val dao: OpenTexD
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalArgumentException("No se pudo leer el archivo.")
             val isZip = bytes.size >= 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
             val text = if (isZip) readZipJson(java.io.ByteArrayInputStream(bytes), temp) else bytes.toString(Charsets.UTF_8)
-            val decks = FlashcardPort.parse(text)
-            var count = 0
-            decks.forEach { deck ->
-                val deckId = ensureDeck(deck.name)
-                deck.cards.forEach { parsed -> insertParsedCard(deckId, parsed, temp); count++ }
-            }
-            if (count == 0) throw IllegalArgumentException("El archivo no contiene flashcards.")
-            "Se importaron $count flashcards en ${decks.size} mazos."
+            insertFlashcardJson(text, temp)
         } finally {
             temp.deleteRecursively()
         }
+    }
+
+    suspend fun importFlashcardsText(text: String): String = withContext(Dispatchers.IO) {
+        val temp = File(context.cacheDir, "flashcard_text_${System.currentTimeMillis()}").apply { mkdirs() }
+        try { insertFlashcardJson(text, temp) } finally { temp.deleteRecursively() }
+    }
+
+    private suspend fun insertFlashcardJson(text: String, temp: File): String {
+        val decks = FlashcardPort.parse(text)
+        var count = 0
+        decks.forEach { deck ->
+            val deckId = ensureDeck(deck.name)
+            deck.cards.forEach { parsed -> insertParsedCard(deckId, parsed, temp); count++ }
+        }
+        if (count == 0) throw IllegalArgumentException("No encontré flashcards en el contenido.")
+        return "Se importaron $count flashcards en ${decks.size} mazos."
     }
 
     private fun readZipJson(input: ByteArrayInputStream, temp: File): String {
@@ -413,26 +430,45 @@ class DocumentRepository(private val context: Context, private val dao: OpenTexD
         )
     }
 
-    suspend fun import(uri: Uri): DocumentEntity = withContext(Dispatchers.IO) {
+    suspend fun import(uri: Uri): DocumentEntity = importDocument(uri, visibleInLibrary = true, openAfterImport = true)
+
+    private suspend fun importDocument(uri: Uri, visibleInLibrary: Boolean, openAfterImport: Boolean): DocumentEntity = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         runCatching { resolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         val existing = dao.findByUri(uri.toString())
-        if (existing != null) { open(existing); return@withContext existing }
+        if (existing != null) {
+            dao.setLibraryVisible(existing.id, visibleInLibrary)
+            if (openAfterImport) open(existing)
+            return@withContext existing.copy(libraryVisible = visibleInLibrary)
+        }
         val name = queryName(resolver, uri) ?: "Documento"
         val type = detectType(name, resolver.getType(uri))
         val preview = if (type == "PDF") renderPdfThumbnail(resolver, uri) else null
-        val document = DocumentEntity(uri = uri.toString(), name = name, type = type, pageCount = preview?.second ?: 0, thumbnailPath = preview?.first)
+        val document = DocumentEntity(uri = uri.toString(), name = name, type = type, pageCount = preview?.second ?: 0, thumbnailPath = preview?.first, libraryVisible = visibleInLibrary)
         val saved = document.copy(id = dao.insertDocument(document))
-        open(saved)
+        if (openAfterImport) open(saved)
         saved
     }
     suspend fun importAll(uris: List<Uri>): List<DocumentEntity> = uris.distinct().mapNotNull { uri -> runCatching { import(uri) }.getOrNull() }
 
-    suspend fun importTree(tree: Uri): Int = withContext(Dispatchers.IO) {
+    suspend fun importTree(tree: Uri): Pair<Int, String> = withContext(Dispatchers.IO) {
         runCatching { context.contentResolver.takePersistableUriPermission(tree, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         val rootId = android.provider.DocumentsContract.getTreeDocumentId(tree)
-        val uris = collectDocuments(tree, rootId, 0)
-        importAll(uris).size
+        val rootUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, rootId)
+        val albumName = queryName(context.contentResolver, rootUri)?.ifBlank { null }
+            ?: rootId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Carpeta importada" }
+        val uris = collectDocuments(tree, rootId, 0).distinct()
+        val folderDocuments = mutableListOf<Pair<Int, DocumentEntity>>()
+        for ((index, uri) in uris.withIndex()) {
+            val document = runCatching { importDocument(uri, visibleInLibrary = false, openAfterImport = false) }.getOrNull() ?: continue
+            dao.setLibraryVisible(document.id, false)
+            dao.closeTab(document.id)
+            folderDocuments += index to document
+        }
+        if (folderDocuments.isEmpty()) return@withContext 0 to albumName
+        val albumId = dao.findAlbum(albumName)?.id ?: dao.insertAlbum(AlbumEntity(name = albumName))
+        folderDocuments.forEach { (position, document) -> dao.addDocumentToAlbum(DocumentAlbumEntity(document.id, albumId, position)) }
+        folderDocuments.size to albumName
     }
 
     private fun collectDocuments(tree: Uri, documentId: String, depth: Int): List<Uri> {
@@ -472,6 +508,7 @@ class DocumentRepository(private val context: Context, private val dao: OpenTexD
 
     suspend fun closeTab(documentId: Long) = dao.closeTab(documentId)
     suspend fun setPinned(documentId: Long, pinned: Boolean) = dao.setPinned(documentId, pinned)
+    suspend fun setLibraryVisible(documentId: Long, visible: Boolean) = dao.setLibraryVisible(documentId, visible)
     suspend fun setAlias(documentId: Long, alias: String) = dao.setAlias(documentId, alias.trim().ifBlank { null })
     suspend fun removeFromLibrary(document: DocumentEntity): Boolean = withContext(Dispatchers.IO) {
         dao.deleteTabsForDocument(document.id)
@@ -537,6 +574,7 @@ class DocumentRepository(private val context: Context, private val dao: OpenTexD
                 val width = 360
                 val height = (page.height * (width.toFloat() / page.width)).toInt().coerceAtLeast(1)
                 val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                android.graphics.Canvas(bitmap).drawColor(android.graphics.Color.WHITE)
                 page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                 val directory = File(context.filesDir, "thumbnails").apply { mkdirs() }
                 val file = File(directory, "${uri.toString().hashCode()}.webp")

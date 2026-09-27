@@ -70,18 +70,55 @@ object FlashcardPort {
     } ?: emptySet()
 
     fun parse(text: String): List<ParsedDeck> {
-        val root = runCatching { JSONObject(text) }.getOrElse { throw IllegalArgumentException("El archivo no contiene flashcards válidas.") }
-        if (root.optString("format") != FORMAT) throw IllegalArgumentException("El archivo no es una exportación de OpenTex.")
-        if (root.optInt("version", 1) > VERSION) throw IllegalArgumentException("Esta exportación usa un formato más reciente de OpenTex.")
-        val decks = root.optJSONArray("decks") ?: return emptyList()
-        return (0 until decks.length()).mapNotNull { deckIndex ->
-            val deck = decks.getJSONObject(deckIndex)
-            val name = deck.optString("name").ifBlank { "General" }
-            val cardsArray = deck.optJSONArray("cards") ?: JSONArray()
-            val parsed = (0 until cardsArray.length()).map { cardIndex -> cardJson(cardsArray.getJSONObject(cardIndex)) }
-            if (parsed.isEmpty()) null else ParsedDeck(name, parsed)
+        val source = text.trim().let { raw ->
+            if (raw.startsWith("```") && raw.contains('\n')) raw.substringAfter('\n').substringBeforeLast("```").trim() else raw
         }
+        val value = runCatching { org.json.JSONTokener(source).nextValue() }
+            .getOrElse { throw IllegalArgumentException("El texto no es JSON válido: ${it.message ?: "revisa comas y comillas"}.") }
+        val decks = when (value) {
+            is JSONObject -> {
+                if (value.has("format") && value.optString("format") != FORMAT) {
+                    throw IllegalArgumentException("El formato indicado no es compatible con OpenTex.")
+                }
+                if (value.optInt("version", 1) > VERSION) throw IllegalArgumentException("Esta exportación usa un formato más reciente de OpenTex.")
+                when {
+                    value.optJSONArray("decks") != null -> parseDecks(value.getJSONArray("decks"))
+                    value.optJSONArray("cards") != null -> listOf(ParsedDeck(value.optString("name").ifBlank { "General" }, parseCards(value.getJSONArray("cards"))))
+                    value.has("front") || value.has("frontLatex") -> listOf(ParsedDeck("General", listOf(cardJson(value))))
+                    else -> throw IllegalArgumentException("Añade una tarjeta con «front» y «back», o un objeto «decks».")
+                }
+            }
+            is JSONArray -> listOf(ParsedDeck("General", parseCards(value)))
+            else -> throw IllegalArgumentException("Pega un objeto de flashcard o una lista de flashcards.")
+        }
+        val cards = decks.flatMap { it.cards }
+        if (cards.isEmpty()) throw IllegalArgumentException("No encontré tarjetas en el JSON.")
+        cards.forEachIndexed { index, card ->
+            if (card.front.isBlank() && card.frontLatex.isNullOrBlank()) throw IllegalArgumentException("A la tarjeta ${index + 1} le falta «front» o «frontLatex».")
+            if (card.back.isBlank() && card.backLatex.isNullOrBlank()) throw IllegalArgumentException("A la tarjeta ${index + 1} le falta «back» o «backLatex».")
+            if (card.type == "multiple_choice" && (card.options.isNullOrBlank() || card.correctOptionIds.isNullOrBlank())) {
+                throw IllegalArgumentException("La tarjeta ${index + 1} necesita «options» y «correct» para opción múltiple.")
+            }
+            if (card.type !in setOf("basic", "reversed", "latex", "multiple_choice", "explained")) throw IllegalArgumentException("El tipo «${card.type}» de la tarjeta ${index + 1} no es compatible.")
+            if (card.type == "multiple_choice") {
+                val options = JSONArray(card.options)
+                val correct = JSONArray(card.correctOptionIds)
+                if (options.length() < 2 || correct.length() == 0) throw IllegalArgumentException("La tarjeta ${index + 1} necesita al menos dos opciones y una respuesta correcta.")
+                for (correctIndex in 0 until correct.length()) {
+                    val optionIndex = correct.getInt(correctIndex)
+                    if (optionIndex !in 0 until options.length()) throw IllegalArgumentException("La respuesta correcta de la tarjeta ${index + 1} apunta a una opción inexistente.")
+                }
+            }
+        }
+        return decks
     }
+
+    private fun parseDecks(decks: JSONArray): List<ParsedDeck> = (0 until decks.length()).map { index ->
+        val deck = decks.getJSONObject(index)
+        ParsedDeck(deck.optString("name").ifBlank { "General" }, parseCards(deck.optJSONArray("cards") ?: JSONArray()))
+    }
+
+    private fun parseCards(cards: JSONArray): List<ParsedCard> = (0 until cards.length()).map { index -> cardJson(cards.getJSONObject(index)) }
 
     private fun cardJson(json: JSONObject): ParsedCard {
         val source = json.optJSONObject("source")

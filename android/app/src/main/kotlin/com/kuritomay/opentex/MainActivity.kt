@@ -16,6 +16,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -51,6 +52,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -61,6 +63,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.view.WindowManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -112,14 +115,22 @@ class OpenTexViewModel(application: android.app.Application) : AndroidViewModel(
     var activeAlbum by mutableStateOf<AlbumWithDocuments?>(null); private set
     var importError by mutableStateOf<String?>(null); private set
     var notice by mutableStateOf<String?>(null); private set
+    var folderImportDestination by mutableStateOf<String?>(null); private set
     fun clearNotice() { notice = null }
+    fun clearFolderImportDestination() { folderImportDestination = null }
     fun importDocuments(uris: List<Uri>) = viewModelScope.launch { runCatching { repository.importAll(uris) }.onSuccess { imported -> imported.lastOrNull()?.let { selectedDocument = it } }.onFailure { importError = "No se pudieron importar los documentos seleccionados." } }
     fun importTree(tree: Uri) = viewModelScope.launch {
         runCatching { repository.importTree(tree) }
-            .onSuccess { count -> if (count == 0) importError = "No se encontraron documentos compatibles en esa carpeta." else notice = "Se importaron $count documentos de la carpeta." }
+            .onSuccess { (count, albumName) ->
+                if (count == 0) importError = "No se encontraron documentos compatibles en esa carpeta."
+                else {
+                    notice = "Se importaron $count documentos al álbum «$albumName»."
+                    folderImportDestination = albumName
+                }
+            }
             .onFailure { importError = "No se pudo importar la carpeta seleccionada." }
     }
-    fun open(document: DocumentEntity) = viewModelScope.launch { repository.open(document); selectedDocument = document }
+    fun open(document: DocumentEntity) = viewModelScope.launch { targetPage = null; val latest = repository.document(document.id) ?: document; repository.open(latest); selectedDocument = latest }
     fun openAt(documentId: Long, page: Int) = viewModelScope.launch {
         val document = repository.document(documentId)
         if (document == null) { importError = "El documento de esta fuente ya no está en la biblioteca."; return@launch }
@@ -168,7 +179,13 @@ class OpenTexViewModel(application: android.app.Application) : AndroidViewModel(
             .onSuccess { notice = it }
             .onFailure { importError = it.message ?: "No se pudieron importar las flashcards." }
     }
+    fun importFlashcardsText(text: String) = viewModelScope.launch {
+        runCatching { repository.importFlashcardsText(text) }
+            .onSuccess { notice = it }
+            .onFailure { importError = it.message ?: "No se pudieron leer las flashcards." }
+    }
     fun setPinned(document: DocumentEntity, pinned: Boolean) = viewModelScope.launch { repository.setPinned(document.id, pinned) }
+    fun showInLibrary(documentId: Long) = viewModelScope.launch { repository.setLibraryVisible(documentId, true) }
     fun renameAlias(document: DocumentEntity, alias: String) = viewModelScope.launch { repository.setAlias(document.id, alias) }
     fun removeFromLibrary(document: DocumentEntity) = viewModelScope.launch { repository.removeFromLibrary(document); if (selectedDocument?.id == document.id) closeReader() }
     fun deleteFileAndRemove(document: DocumentEntity) = viewModelScope.launch { if (!repository.deleteFileAndRemove(document)) importError = "Android no concedió permiso para eliminar este archivo." }
@@ -184,7 +201,7 @@ class OpenTexViewModel(application: android.app.Application) : AndroidViewModel(
     }
     when {
         document != null -> PdfReader(document, viewModel, viewModel::closeReader, viewModel::saveReadingState)
-        album != null -> AlbumDetail(album, viewModel::closeAlbum, viewModel::albumDocuments, viewModel::open)
+        album != null -> AlbumDetail(album, viewModel::closeAlbum, viewModel::albumDocuments, viewModel::open, viewModel::showInLibrary)
         else -> Home(viewModel, onImport, onExportCards, onImportCards, onImportFolder)
     }
     CrashReportDialog()
@@ -196,21 +213,36 @@ class OpenTexViewModel(application: android.app.Application) : AndroidViewModel(
     val albums by viewModel.albums.collectAsStateWithLifecycle()
     val tabs by viewModel.tabs.collectAsStateWithLifecycle()
     val flashcards by viewModel.flashcards.collectAsStateWithLifecycle()
-    var section by rememberSaveable { mutableIntStateOf(0) }; var createAlbum by remember { mutableStateOf(false) }; var assigningDocument by remember { mutableStateOf<DocumentEntity?>(null) }; var managingDocument by remember { mutableStateOf<DocumentEntity?>(null) }; var renamingDocument by remember { mutableStateOf<DocumentEntity?>(null) }; var confirmingRemoval by remember { mutableStateOf<DocumentEntity?>(null) }
+    var section by rememberSaveable { mutableIntStateOf(0) }; var createAlbum by remember { mutableStateOf(false) }; var assigningDocument by remember { mutableStateOf<DocumentEntity?>(null) }; var managingDocument by remember { mutableStateOf<DocumentEntity?>(null) }; var renamingDocument by remember { mutableStateOf<DocumentEntity?>(null) }; var confirmingRemoval by remember { mutableStateOf<DocumentEntity?>(null) }; var pasteJson by remember { mutableStateOf(false) }
     var editingCard by remember { mutableStateOf<FlashcardWithDeck?>(null) }
     var libraryQuery by rememberSaveable { mutableStateOf("") }
     var searchVisible by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(viewModel.folderImportDestination) {
+        if (viewModel.folderImportDestination != null) {
+            section = 1
+            viewModel.clearFolderImportDestination()
+        }
+    }
+    if (pasteJson) {
+        BackHandler { pasteJson = false }
+        FlashcardJsonScreen(
+            dismiss = { pasteJson = false },
+            importText = { raw -> viewModel.importFlashcardsText(raw); pasteJson = false },
+        )
+        return
+    }
     Scaffold(topBar = {
         Column {
-            OpenTexTopBar(section, onImport, if (section == 1) { { createAlbum = true } } else null, onSearch = { searchVisible = !searchVisible }, onExportCards = onExportCards, onImportCards = onImportCards, onImportFolder = onImportFolder)
+            OpenTexTopBar(section, onImport, if (section == 1) { { createAlbum = true } } else null, onSearch = { searchVisible = !searchVisible }, onExportCards = onExportCards, onImportCards = onImportCards, onImportFolder = onImportFolder, onPasteJson = { pasteJson = true })
             if (section == 0) SearchField(libraryQuery, { libraryQuery = it }, { libraryQuery = ""; searchVisible = false }, searchVisible)
         }
     }, bottomBar = { OpenTexBottomNavigation(section) { section = it } }) { padding ->
         when (section) {
-            0 -> if (!viewModel.libraryLoaded) LibraryLoading(Modifier.padding(padding)) else LibraryScreen(documents, tabs, Modifier.padding(padding), viewModel::open, viewModel::closeTab, { managingDocument = it }, onImport, libraryQuery)
+            0 -> if (!viewModel.libraryLoaded) LibraryLoading(Modifier.padding(padding)) else LibraryScreen(documents, tabs, Modifier.padding(padding), viewModel::open, viewModel::closeTab, { managingDocument = it }, onImport, libraryQuery, folderAlbumsExist = albums.any { it.documentCount > 0 }, openAlbums = { section = 1 }, recentDocuments = recent)
             1 -> AlbumsScreen(albums, Modifier.padding(padding), viewModel::selectAlbum, { createAlbum = true })
             2 -> FlashcardsScreen(flashcards, Modifier.padding(padding), { id, rating -> viewModel.rateFlashcard(id, rating) }, { id, page -> viewModel.openAt(id, page) }, editCard = { editingCard = it })
-            else -> RecentScreen(recent, Modifier.padding(padding), viewModel::open)
+            3 -> RecentScreen(recent, Modifier.padding(padding), viewModel::open)
+            else -> AboutScreen(Modifier.padding(padding))
         }
     }
     if (createAlbum) AlbumDialog({ createAlbum = false }) { viewModel.createAlbum(it); createAlbum = false }
@@ -255,20 +287,58 @@ private fun CrashReportDialog() {
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun OpenTexTopBar(section: Int, onImport: () -> Unit, onAdd: (() -> Unit)?, onSearch: () -> Unit, onExportCards: () -> Unit = {}, onImportCards: () -> Unit = {}, onImportFolder: () -> Unit = {}) = TopAppBar(
-    title = { Text(if (section == 0) "OpenTex" else listOf("Biblioteca", "Álbumes", "Flashcards", "Recientes")[section], style = MaterialTheme.typography.headlineSmall) },
+@Composable private fun OpenTexTopBar(section: Int, onImport: () -> Unit, onAdd: (() -> Unit)?, onSearch: () -> Unit, onExportCards: () -> Unit = {}, onImportCards: () -> Unit = {}, onImportFolder: () -> Unit = {}, onPasteJson: () -> Unit = {}) = TopAppBar(
+    title = { Text(if (section == 0) "OpenTex" else listOf("Biblioteca", "Álbumes", "Flashcards", "Recientes", "Sobre mí")[section], style = MaterialTheme.typography.headlineSmall) },
     actions = {
         when {
             section == 0 -> { IconButton(onClick = onSearch) { Icon(Icons.Outlined.Search, "Buscar") }; IconButton(onClick = onImport) { Icon(Icons.Outlined.Add, "Abrir PDF") }; IconButton(onClick = onImportFolder) { Icon(Icons.Outlined.CreateNewFolder, "Importar carpeta") } }
             section == 1 -> onAdd?.let { IconButton(onClick = it) { Icon(Icons.Outlined.Add, "Crear álbum") } }
-            section == 2 -> { IconButton(onClick = onImportCards) { Icon(Icons.Outlined.FileDownload, "Importar flashcards") }; IconButton(onClick = onExportCards) { Icon(Icons.Outlined.FileUpload, "Exportar flashcards") } }
+            section == 2 -> { IconButton(onClick = onPasteJson) { Icon(Icons.Outlined.Code, "Pegar JSON") }; IconButton(onClick = onImportCards) { Icon(Icons.Outlined.FileDownload, "Importar archivo") }; IconButton(onClick = onExportCards) { Icon(Icons.Outlined.FileUpload, "Exportar flashcards") } }
         }
     },
     colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
 )
 
 @Composable private fun OpenTexBottomNavigation(selected: Int, select: (Int) -> Unit) = NavigationBar(containerColor = OpenTexColor.Surface) {
-    listOf("Biblioteca" to Icons.Outlined.MenuBook, "Álbumes" to Icons.Outlined.CollectionsBookmark, "Flashcards" to Icons.Outlined.Style, "Recientes" to Icons.Outlined.History).forEachIndexed { index, entry -> NavigationBarItem(selected = index == selected, onClick = { select(index) }, icon = { Icon(entry.second, null) }, label = { Text(entry.first) }) }
+    listOf("Biblioteca" to Icons.Outlined.MenuBook, "Álbumes" to Icons.Outlined.CollectionsBookmark, "Flashcards" to Icons.Outlined.Style, "Recientes" to Icons.Outlined.History, "Sobre mí" to Icons.Outlined.PersonOutline).forEachIndexed { index, entry -> NavigationBarItem(selected = index == selected, onClick = { select(index) }, icon = { Icon(entry.second, null) }, label = { Text(entry.first) }) }
+}
+
+@Composable
+private fun AboutScreen(modifier: Modifier = Modifier) {
+    val uriHandler = LocalUriHandler.current
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(OpenTexSpacing.Lg),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Spacer(Modifier.height(OpenTexSpacing.Xxl))
+        Surface(Modifier.size(88.dp), color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(44.dp)) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(Icons.Outlined.PersonOutline, contentDescription = null, modifier = Modifier.size(44.dp), tint = MaterialTheme.colorScheme.primary)
+            }
+        }
+        Spacer(Modifier.height(OpenTexSpacing.Lg))
+        Text("Sobre mí", style = MaterialTheme.typography.headlineMedium)
+        Text("Kuritomay", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(OpenTexSpacing.Xl))
+        Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(OpenTexSpacing.Lg)) {
+                Text("OpenTex", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.height(OpenTexSpacing.Xs))
+                Text("Lector y espacio de estudio para tus libros, apuntes y flashcards.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(OpenTexSpacing.Lg))
+                OutlinedButton(onClick = { uriHandler.openUri("https://github.com/Kuritomay") }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Outlined.Code, null)
+                    Spacer(Modifier.width(OpenTexSpacing.Sm))
+                    Text("GitHub · @Kuritomay")
+                    Spacer(Modifier.weight(1f))
+                    Icon(Icons.Outlined.OpenInNew, "Abrir GitHub", Modifier.size(18.dp))
+                }
+                TextButton(onClick = { uriHandler.openUri("https://github.com/Kuritomay/opentex") }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Text("Ver repositorio de OpenTex")
+                }
+            }
+        }
+    }
 }
 
 
@@ -307,6 +377,8 @@ private fun CrashReportDialog() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun PdfReader(document: DocumentEntity, viewModel: OpenTexViewModel, close: () -> Unit, save: (DocumentEntity, Int, Float) -> Unit) {
     var page by rememberSaveable(document.id, viewModel.targetPage) { mutableIntStateOf((viewModel.targetPage ?: document.currentPage).coerceIn(0, (document.pageCount - 1).coerceAtLeast(0))) }
+    var showPageDialog by rememberSaveable(document.id) { mutableStateOf(false) }
+    var requestedPage by rememberSaveable(document.id) { mutableStateOf("") }
     var zoom by rememberSaveable(document.id) { mutableFloatStateOf(document.zoom.coerceAtLeast(1f)) }
     var panX by rememberSaveable(document.id) { mutableFloatStateOf(0f) }
     var panY by rememberSaveable(document.id) { mutableFloatStateOf(0f) }
@@ -317,13 +389,32 @@ private fun CrashReportDialog() {
     var strokeSize by rememberSaveable { mutableFloatStateOf(.009f) }
     val undoStack = remember { mutableStateListOf<EditorAction>() }
     val redoStack = remember { mutableStateListOf<EditorAction>() }
+    var captureSelection by remember(document.id, page) { mutableStateOf<CaptureSelection?>(null) }
+    var captureMode by rememberSaveable(document.id, page) { mutableStateOf("Rectángulo") }
     var savedCapture by remember { mutableStateOf<CaptureEntity?>(null) }
     var noteDraft by remember { mutableStateOf<NoteDraft?>(null) }
     var flashcardDraft by remember { mutableStateOf<FlashcardDraft?>(null) }
+    var eyeProtection by rememberSaveable(document.id) { mutableStateOf(false) }
+    var keepScreenOn by rememberSaveable(document.id) { mutableStateOf(false) }
+    var readerMenuExpanded by remember { mutableStateOf(false) }
     val isText = document.type == "TXT" || document.type == "MD"
     BackHandler(enabled = selectedTool != null || showNotes) { when { selectedTool != null -> selectedTool = null; showNotes -> showNotes = false } }
     val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(null, document.uri, page) { value = withContext(Dispatchers.IO) { renderPdfPage(context, document.uri, page) } }
+    val hostActivity = context as? ComponentActivity
+    DisposableEffect(hostActivity, keepScreenOn) {
+        val window = hostActivity?.window
+        if (keepScreenOn) window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+    var pageBitmap by remember(document.id, document.uri, page) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(document.id, document.uri, page) {
+        val requestedPage = page
+        pageBitmap = null
+        val rendered = withContext(Dispatchers.IO) { renderPdfPage(context, document.uri, requestedPage) }
+        if (page == requestedPage) pageBitmap = rendered
+    }
+    val renderedPage = pageBitmap
     val annotations by viewModel.annotations(document.id, page).collectAsStateWithLifecycle(emptyList())
     val notes by viewModel.notes(document.id).collectAsStateWithLifecycle(emptyList())
     val captures by viewModel.captures(document.id).collectAsStateWithLifecycle(emptyList())
@@ -331,26 +422,117 @@ private fun CrashReportDialog() {
         val next = (zoom * scale).coerceIn(1f, 5f); zoom = next
         panX = if (next == 1f) 0f else panX + offset.x; panY = if (next == 1f) 0f else panY + offset.y
     }
-    LaunchedEffect(page) { save(document, page, zoom) }
+    LaunchedEffect(document.id, viewModel.targetPage) {
+        viewModel.targetPage?.let { page = it.coerceIn(0, (document.pageCount - 1).coerceAtLeast(0)) }
+    }
+    LaunchedEffect(page) { save(document, page, zoom); zoom = 1f; panX = 0f; panY = 0f }
     LaunchedEffect(zoom) { delay(600); save(document, page, zoom) }
     Scaffold(
-        topBar = { TopAppBar(title = { Text(document.name, maxLines = 1, overflow = TextOverflow.Ellipsis) }, navigationIcon = { IconButton(close) { Icon(Icons.Outlined.ArrowBack, "Biblioteca") } }, actions = { if (isText) Text(document.type, style = MaterialTheme.typography.labelSmall) else Text("${page + 1} / ${document.pageCount}", style = MaterialTheme.typography.labelSmall); IconButton({ showNotes = !showNotes }) { Icon(Icons.Outlined.NoteAlt, "Notas") }; IconButton({}) { Icon(Icons.Outlined.BookmarkBorder, "Marcador") }; IconButton({}) { Icon(Icons.Outlined.MoreHoriz, "Menú") } }, colors = TopAppBarDefaults.topAppBarColors(containerColor = OpenTexColor.Surface)) },
-        bottomBar = { if (!showNotes && !isText) ReaderToolbar(selectedTool, undoStack.isNotEmpty(), redoStack.isNotEmpty(), { label -> if (label == "Nota") { noteDraft = NoteDraft(documentId = document.id, pageNumber = page); selectedTool = null } else selectedTool = if (selectedTool == label) null else label }, { val action = undoStack.removeLastOrNull() ?: return@ReaderToolbar; when (action) { is EditorAction.Add -> viewModel.deleteAnnotation(action.annotation.id); is EditorAction.Remove -> viewModel.restoreAnnotation(action.annotation) }; redoStack.add(action) }, { val action = redoStack.removeLastOrNull() ?: return@ReaderToolbar; when (action) { is EditorAction.Add -> viewModel.restoreAnnotation(action.annotation); is EditorAction.Remove -> viewModel.deleteAnnotation(action.annotation.id) }; undoStack.add(action) }) },
+        topBar = {
+            TopAppBar(
+                title = { Text(document.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                navigationIcon = { IconButton(close) { Icon(Icons.Outlined.ArrowBack, "Volver a la biblioteca") } },
+                actions = {
+                    if (isText) Text(document.type, style = MaterialTheme.typography.labelSmall)
+                    if (!isText && !showNotes) TextButton(onClick = {
+                        val activating = selectedTool != "Capturar"
+                        selectedTool = if (activating) "Capturar" else null
+                        if (activating) { captureSelection = null; captureMode = "Rectángulo"; zoom = 1f; panX = 0f; panY = 0f }
+                    }) {
+                        Icon(Icons.Outlined.CropFree, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(OpenTexSpacing.Xs))
+                        Text("Capturar")
+                    }
+                    IconButton({ showNotes = !showNotes }) { Icon(Icons.Outlined.NoteAlt, "Notas") }
+                    Box {
+                        IconButton(onClick = { readerMenuExpanded = true }) { Icon(Icons.Outlined.MoreVert, "Opciones de lectura") }
+                        DropdownMenu(expanded = readerMenuExpanded, onDismissRequest = { readerMenuExpanded = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Protección ocular") },
+                                leadingIcon = { Icon(Icons.Outlined.WbSunny, null) },
+                                trailingIcon = { Switch(checked = eyeProtection, onCheckedChange = null) },
+                                onClick = { eyeProtection = !eyeProtection; readerMenuExpanded = false },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Mantener pantalla encendida") },
+                                leadingIcon = { Icon(Icons.Outlined.PhoneAndroid, null) },
+                                trailingIcon = { Switch(checked = keepScreenOn, onCheckedChange = null) },
+                                onClick = { keepScreenOn = !keepScreenOn; readerMenuExpanded = false },
+                            )
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = OpenTexColor.Surface),
+            )
+        },
+        bottomBar = {
+            if (!showNotes && !isText) {
+                if (selectedTool == "Capturar") CaptureActionBar(
+                    mode = captureMode,
+                    selectMode = { captureMode = it },
+                    hasSelection = captureSelection != null,
+                    cancel = { selectedTool = null; captureSelection = null },
+                    save = { val selection = captureSelection; val source = renderedPage; if (selection != null && source != null) viewModel.saveCapture(document.id, page, selection, source) { savedCapture = it; selectedTool = null; captureSelection = null } },
+                    saveEnabled = captureSelection != null && renderedPage != null,
+                    clearSelection = { captureSelection = null },
+                ) else Column {
+                ReaderToolbar(
+                    selectedTool, undoStack.isNotEmpty(), redoStack.isNotEmpty(),
+                    { label ->
+                        if (label in setOf("Nota", "Post-it", "Resumen")) {
+                            val type = when (label) { "Post-it" -> "reminder"; "Resumen" -> "summary"; else -> "normal" }
+                            noteDraft = NoteDraft(documentId = document.id, pageNumber = page, type = type)
+                            selectedTool = null
+                        } else {
+                            val enabling = selectedTool != label
+                            selectedTool = if (enabling) label else null
+                            if (label == "Capturar") {
+                                captureSelection = null
+                                captureMode = "Rectángulo"
+                                if (enabling) { zoom = 1f; panX = 0f; panY = 0f }
+                            }
+                        }
+                    },
+                    {
+                        val action = undoStack.removeLastOrNull() ?: return@ReaderToolbar
+                        when (action) { is EditorAction.Add -> viewModel.deleteAnnotation(action.annotation.id); is EditorAction.Remove -> viewModel.restoreAnnotation(action.annotation) }
+                        redoStack.add(action)
+                    },
+                    {
+                        val action = redoStack.removeLastOrNull() ?: return@ReaderToolbar
+                        when (action) { is EditorAction.Add -> viewModel.restoreAnnotation(action.annotation); is EditorAction.Remove -> viewModel.deleteAnnotation(action.annotation.id) }
+                        undoStack.add(action)
+                    },
+                )
+                    ReaderPageNavigation(page, document.pageCount, zoom, { if (page > 0) page-- }, { requestedPage = (page + 1).toString(); showPageDialog = true }, { if (page + 1 < document.pageCount) page++ })
+                }
+            }
+        },
     ) { padding ->
         when {
             showNotes -> ReaderNotes(page, notes, captures, Modifier.padding(padding), createNote = { notePage -> noteDraft = NoteDraft(documentId = document.id, pageNumber = notePage) }, editNote = { note -> noteDraft = NoteDraft(id = note.id, documentId = note.documentId, pageNumber = note.pageNumber, captureId = note.captureId, type = note.type, title = note.title, body = note.body, tags = note.tags.orEmpty(), createdAt = note.createdAt) }, deleteNote = viewModel::deleteNote, goToPage = { target -> page = target.coerceIn(0, (document.pageCount - 1).coerceAtLeast(0)); showNotes = false })
             isText -> TextDocument(document, Modifier.fillMaxSize().padding(padding))
             else -> Box(Modifier.fillMaxSize().padding(padding).background(OpenTexColor.Background), Alignment.Center) {
-                val pageBitmap = bitmap
-                if (pageBitmap == null) {
-                    if (document.type == "PDF") CircularProgressIndicator() else UnsupportedFormat(document.type)
-                } else Image(pageBitmap.asImageBitmap(), null, Modifier.fillMaxWidth().graphicsLayer(scaleX = zoom, scaleY = zoom, translationX = panX, translationY = panY).transformable(state).pointerInput(Unit) { detectTapGestures(onDoubleTap = { zoom = if (zoom > 1.1f) 1f else 2.25f; panX = 0f; panY = 0f }) }, contentScale = ContentScale.Fit)
+                if (renderedPage == null) {
+                    if (document.type == "PDF") Column(horizontalAlignment = Alignment.CenterHorizontally) { CircularProgressIndicator(); Spacer(Modifier.height(OpenTexSpacing.Md)); Text("Cargando página ${page + 1} de ${document.pageCount}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) } else UnsupportedFormat(document.type)
+            } else Image(renderedPage.asImageBitmap(), null, Modifier.fillMaxWidth().graphicsLayer(scaleX = zoom, scaleY = zoom, translationX = panX, translationY = panY).transformable(state).pointerInput(Unit) { detectTapGestures(onDoubleTap = { zoom = if (zoom > 1.1f) 1f else 2.25f; panX = 0f; panY = 0f }) }, contentScale = ContentScale.Fit)
+            if (eyeProtection && renderedPage != null) EyeComfortOverlay(renderedPage.width, renderedPage.height, Modifier.fillMaxSize())
             AnnotationCanvas(annotations, selectedTool, annotationColor, strokeSize, Modifier.fillMaxSize(), { points, _ -> viewModel.saveAnnotation(AnnotationEntity(documentId = document.id, pageNumber = page, tool = selectedTool ?: return@AnnotationCanvas, color = annotationColor.toArgb().toLong(), strokeWidth = strokeSize, opacity = if (selectedTool == "Resaltar") .34f else .9f, points = points)) { inserted -> undoStack.add(EditorAction.Add(inserted)); redoStack.clear() } }, { annotation -> viewModel.deleteAnnotation(annotation.id); undoStack.add(EditorAction.Remove(annotation)); redoStack.clear() })
-            if (selectedTool == "Capturar" && pageBitmap != null) CaptureSelector(Modifier.fillMaxSize()) { selection -> viewModel.saveCapture(document.id, page, selection, pageBitmap) { savedCapture = it; selectedTool = null } }
+            if (selectedTool == "Capturar" && renderedPage != null) {
+                CaptureSelector(renderedPage.width, renderedPage.height, captureSelection, captureMode, Modifier.fillMaxSize(), { captureSelection = it }, { captureSelection = null })
+            }
             AnimatedVisibility(selectedTool == "Lápiz" || selectedTool == "Resaltar", Modifier.align(Alignment.BottomCenter)) { val tool = selectedTool ?: return@AnimatedVisibility; AnnotationOptions(tool, annotationColor, strokeSize, { annotationColorValue = it.toArgb().toLong() }, { strokeSize = it }) }
-            Surface(Modifier.align(Alignment.BottomEnd).padding(OpenTexSpacing.Md), color = OpenTexColor.SurfaceElevated, shape = MaterialTheme.shapes.medium) { Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = OpenTexSpacing.Xs)) { IconButton({ if (page > 0) page-- }) { Icon(Icons.Outlined.ChevronLeft, "Página anterior") }; Text("${(zoom * 100).roundToInt()}%", style = MaterialTheme.typography.labelSmall); IconButton({ if (page + 1 < document.pageCount) page++ }) { Icon(Icons.Outlined.ChevronRight, "Página siguiente") } } }
             }
         }
+    }
+    if (showPageDialog) {
+        AlertDialog(
+            onDismissRequest = { showPageDialog = false },
+            title = { Text("Ir a una página") },
+            text = { OutlinedTextField(requestedPage, { requestedPage = it.filter(Char::isDigit).take(6) }, label = { Text("Página (1–${document.pageCount})") }, singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number)) },
+            confirmButton = { TextButton(onClick = { requestedPage.toIntOrNull()?.let { page = (it - 1).coerceIn(0, (document.pageCount - 1).coerceAtLeast(0)) }; showPageDialog = false }, enabled = requestedPage.toIntOrNull()?.let { it in 1..document.pageCount } == true) { Text("Ir") } },
+            dismissButton = { TextButton({ showPageDialog = false }) { Text("Cancelar") } },
+        )
     }
     savedCapture?.let { capture ->
         AlertDialog(
@@ -365,8 +547,8 @@ private fun CrashReportDialog() {
                     TextButton({ flashcardDraft = FlashcardDraft(documentId = document.id, pageNumber = capture.pageNumber, captureId = capture.id, frontImage = capture.imagePath); savedCapture = null }, Modifier.fillMaxWidth()) { Text("Crear flashcard desde esta captura") }
                 }
             },
-            confirmButton = { TextButton({ savedCapture = null }) { Text("Guardar captura") } },
-            dismissButton = { TextButton({ viewModel.deleteCapture(capture); savedCapture = null }) { Text("Cancelar") } },
+            confirmButton = { TextButton({ savedCapture = null }) { Text("Listo") } },
+            dismissButton = { TextButton({ viewModel.deleteCapture(capture); savedCapture = null }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Descartar") } },
         )
     }
     noteDraft?.let { draft ->
@@ -385,11 +567,193 @@ private fun CrashReportDialog() {
         )
     }
 }
-@Composable private fun ReaderToolbar(selected: String?, canUndo: Boolean, canRedo: Boolean, select: (String) -> Unit, undo: () -> Unit, redo: () -> Unit) = Surface(color = OpenTexColor.Surface, tonalElevation = 2.dp) { Row(Modifier.fillMaxWidth().padding(horizontal = OpenTexSpacing.Sm), horizontalArrangement = Arrangement.SpaceEvenly) { listOf("Lápiz" to Icons.Outlined.Edit, "Resaltar" to Icons.Outlined.Highlight, "Borrador" to Icons.Outlined.DeleteOutline, "Capturar" to Icons.Outlined.CropFree, "Nota" to Icons.Outlined.NoteAdd).forEach { (label, icon) -> IconButton({ select(label) }) { Icon(icon, label, tint = if (selected == label) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant) } }; IconButton(undo, enabled = canUndo) { Icon(Icons.Outlined.Undo, "Deshacer") }; IconButton(redo, enabled = canRedo) { Icon(Icons.Outlined.Redo, "Rehacer") } } }
+@Composable
+private fun ReaderPageNavigation(page: Int, pageCount: Int, zoom: Float, previous: () -> Unit, jump: () -> Unit, next: () -> Unit) = Surface(color = OpenTexColor.Surface, tonalElevation = 2.dp) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = OpenTexSpacing.Sm, vertical = OpenTexSpacing.Xs), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = previous, enabled = page > 0) { Icon(Icons.Outlined.ChevronLeft, "Página anterior") }
+        TextButton(onClick = jump, modifier = Modifier.weight(1f)) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("${page + 1} / $pageCount", style = MaterialTheme.typography.labelLarge)
+                Text("${(zoom * 100).roundToInt()}% · Ir a página", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        IconButton(onClick = next, enabled = page + 1 < pageCount) { Icon(Icons.Outlined.ChevronRight, "Página siguiente") }
+    }
+}
+
+@Composable
+private fun CaptureActionBar(mode: String, selectMode: (String) -> Unit, hasSelection: Boolean, cancel: () -> Unit, save: () -> Unit, saveEnabled: Boolean, clearSelection: () -> Unit) = Surface(color = OpenTexColor.Surface, tonalElevation = 3.dp) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = OpenTexSpacing.Sm, vertical = OpenTexSpacing.Xs)) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(OpenTexSpacing.Xs), verticalAlignment = Alignment.CenterVertically) {
+            listOf("Seleccionar" to Icons.Outlined.SelectAll, "Rectángulo" to Icons.Outlined.Crop, "Mano" to Icons.Outlined.PanTool, "Borrar" to Icons.Outlined.DeleteOutline).forEach { (label, icon) ->
+                FilterChip(
+                    selected = mode == label,
+                    onClick = { selectMode(label); if (label == "Borrar") clearSelection() },
+                    label = { Text(label) },
+                    leadingIcon = { Icon(icon, null, Modifier.size(18.dp)) },
+                )
+            }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(if (hasSelection) "Área seleccionada" else "Arrastra para seleccionar el área", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = cancel) { Text("Cancelar") }
+            Button(onClick = save, enabled = saveEnabled) {
+                Icon(Icons.Outlined.CropFree, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(OpenTexSpacing.Xs))
+                Text("Guardar captura")
+            }
+        }
+    }
+}
+
+@Composable private fun ReaderToolbar(selected: String?, canUndo: Boolean, canRedo: Boolean, select: (String) -> Unit, undo: () -> Unit, redo: () -> Unit) = Surface(color = OpenTexColor.Surface, tonalElevation = 2.dp) {
+    var moreExpanded by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = OpenTexSpacing.Xs, vertical = OpenTexSpacing.Xs), verticalAlignment = Alignment.CenterVertically) {
+        listOf("Resaltar" to Icons.Outlined.Highlight, "Nota" to Icons.Outlined.NoteAdd, "Post-it" to Icons.Outlined.PushPin, "Resumen" to Icons.Outlined.Summarize).forEach { (label, icon) ->
+            FilterChip(
+                selected = selected == label,
+                onClick = { select(label) },
+                label = { Text(label, maxLines = 1, style = MaterialTheme.typography.labelSmall) },
+                leadingIcon = { Icon(icon, null, Modifier.size(16.dp)) },
+                modifier = Modifier.weight(1f).padding(horizontal = 2.dp),
+            )
+        }
+        Box {
+            IconButton(onClick = { moreExpanded = true }) { Icon(Icons.Outlined.MoreVert, "Más herramientas") }
+            DropdownMenu(expanded = moreExpanded, onDismissRequest = { moreExpanded = false }) {
+                DropdownMenuItem(text = { Text("Lápiz") }, leadingIcon = { Icon(Icons.Outlined.Edit, null) }, onClick = { select("Lápiz"); moreExpanded = false })
+                DropdownMenuItem(text = { Text("Borrador") }, leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null) }, onClick = { select("Borrador"); moreExpanded = false })
+                HorizontalDivider()
+                DropdownMenuItem(text = { Text("Deshacer") }, leadingIcon = { Icon(Icons.Outlined.Undo, null) }, enabled = canUndo, onClick = { undo(); moreExpanded = false })
+                DropdownMenuItem(text = { Text("Rehacer") }, leadingIcon = { Icon(Icons.Outlined.Redo, null) }, enabled = canRedo, onClick = { redo(); moreExpanded = false })
+            }
+        }
+    }
+}
+@Composable
+private fun EyeComfortOverlay(bitmapWidth: Int, bitmapHeight: Int, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val scale = minOf(size.width / bitmapWidth.toFloat(), size.height / bitmapHeight.toFloat())
+        val pageWidth = bitmapWidth * scale
+        val pageHeight = bitmapHeight * scale
+        drawRect(
+            color = Color(0xFFFFE2B3).copy(alpha = .16f),
+            topLeft = Offset((size.width - pageWidth) / 2f, (size.height - pageHeight) / 2f),
+            size = androidx.compose.ui.geometry.Size(pageWidth, pageHeight),
+        )
+    }
+}
 @Composable private fun AnnotationOptions(tool: String, selectedColor: Color, strokeSize: Float, selectColor: (Color) -> Unit, selectSize: (Float) -> Unit) = Surface(Modifier.padding(bottom = 56.dp), color = OpenTexColor.SurfaceElevated, shape = MaterialTheme.shapes.medium) { Row(Modifier.padding(OpenTexSpacing.Sm), horizontalArrangement = Arrangement.spacedBy(OpenTexSpacing.Sm), verticalAlignment = Alignment.CenterVertically) { Text(tool, style = MaterialTheme.typography.labelSmall); listOf(OpenTexColor.AnnotationYellow, OpenTexColor.AnnotationBlue, OpenTexColor.AnnotationGreen, OpenTexColor.AnnotationPink, OpenTexColor.AnnotationPurple).forEach { color -> IconButton({ selectColor(color) }, Modifier.size(28.dp)) { Box(Modifier.size(if (color == selectedColor) 20.dp else 16.dp).clip(RoundedCornerShape(10.dp)).background(color)) } }; TextButton({ selectSize(if (strokeSize < .012f) .016f else .009f) }) { Text("Grosor") } } }
 private sealed interface EditorAction { val annotation: AnnotationEntity; data class Add(override val annotation: AnnotationEntity) : EditorAction; data class Remove(override val annotation: AnnotationEntity) : EditorAction }
 @Composable private fun AnnotationCanvas(annotations: List<AnnotationEntity>, tool: String?, color: Color, strokeSize: Float, modifier: Modifier, onStroke: (String, Float) -> Unit, onErase: (AnnotationEntity) -> Unit) { var draft by remember { mutableStateOf<List<Offset>>(emptyList()) }; val drawingModifier = when (tool) { "Lápiz", "Resaltar" -> Modifier.pointerInput(tool, color, strokeSize) { detectDragGestures(onDragStart = { draft = listOf(it) }, onDrag = { change, _ -> change.consume(); draft = draft + change.position }, onDragEnd = { if (draft.size > 1) onStroke(draft.joinToString(";") { "${it.x / size.width},${it.y / size.height}" }, minOf(size.width, size.height).toFloat()); draft = emptyList() }) }; "Borrador" -> Modifier.pointerInput(annotations) { detectTapGestures { point -> annotations.lastOrNull { annotation -> annotationPoints(annotation.points).any { kotlin.math.hypot((it.x - point.x / size.width).toDouble(), (it.y - point.y / size.height).toDouble()) < .035 } }?.let(onErase) } }; else -> Modifier }; Canvas(modifier.then(drawingModifier)) { annotations.forEach { annotation -> drawAnnotation(annotation, size) }; if (draft.size > 1) drawPath(pointsToPath(draft), color.copy(alpha = if (tool == "Resaltar") .34f else .9f), style = Stroke(width = strokeSize * minOf(size.width, size.height), cap = StrokeCap.Round, join = StrokeJoin.Round)) } }
-@Composable private fun CaptureSelector(modifier: Modifier, onCapture: (CaptureSelection) -> Unit) { var start by remember { mutableStateOf<Offset?>(null) }; var end by remember { mutableStateOf<Offset?>(null) }; val primary = MaterialTheme.colorScheme.primary; Canvas(modifier.pointerInput(Unit) { detectDragGestures(onDragStart = { start = it; end = it }, onDrag = { change, _ -> change.consume(); end = change.position }, onDragEnd = { val first = start; val last = end; if (first != null && last != null) { val left = minOf(first.x, last.x) / size.width; val top = minOf(first.y, last.y) / size.height; val width = kotlin.math.abs(first.x - last.x) / size.width; val height = kotlin.math.abs(first.y - last.y) / size.height; if (width > .02f && height > .02f) onCapture(CaptureSelection(left, top, width, height)) }; start = null; end = null }) }) { val first = start; val last = end; if (first != null && last != null) { val rect = Rect(minOf(first.x, last.x), minOf(first.y, last.y), maxOf(first.x, last.x), maxOf(first.y, last.y)); drawRect(Color.Black.copy(alpha = .28f)); drawRect(Color.Transparent, topLeft = rect.topLeft, size = rect.size); drawRect(primary, topLeft = rect.topLeft, size = rect.size, style = Stroke(width = 2.dp.toPx())) } } }
+@Composable
+private fun CaptureSelector(bitmapWidth: Int, bitmapHeight: Int, selection: CaptureSelection?, mode: String, modifier: Modifier, onCapture: (CaptureSelection) -> Unit, onClear: () -> Unit) {
+    var start by remember { mutableStateOf<Offset?>(null) }
+    var end by remember { mutableStateOf<Offset?>(null) }
+    val currentSelection by rememberUpdatedState(selection)
+    val primary = MaterialTheme.colorScheme.primary
+    val gestureModifier = when (mode) {
+        "Mano" -> Modifier
+        "Borrar" -> Modifier.pointerInput(bitmapWidth, bitmapHeight, mode) { detectTapGestures { onClear() } }
+        else -> Modifier.pointerInput(bitmapWidth, bitmapHeight, mode) {
+        val fitScale = minOf(size.width / bitmapWidth.toFloat(), size.height / bitmapHeight.toFloat())
+        val pageWidth = bitmapWidth * fitScale
+        val pageHeight = bitmapHeight * fitScale
+        val pageLeft = (size.width - pageWidth) / 2f
+        val pageTop = (size.height - pageHeight) / 2f
+        fun clampToPage(point: Offset) = Offset(point.x.coerceIn(pageLeft, pageLeft + pageWidth), point.y.coerceIn(pageTop, pageTop + pageHeight))
+        var movingSelection = false
+        var gestureOrigin = Offset.Zero
+        var selectionAtStart: CaptureSelection? = null
+        detectDragGestures(
+            onDragStart = { point ->
+                val clamped = clampToPage(point)
+                val existing = currentSelection
+                val left = pageLeft + (existing?.left ?: 0f) * pageWidth
+                val top = pageTop + (existing?.top ?: 0f) * pageHeight
+                val rect = existing?.let { Rect(left, top, left + it.width * pageWidth, top + it.height * pageHeight) }
+                selectionAtStart = existing
+                gestureOrigin = clamped
+                val corners = rect?.let { listOf(it.topLeft, Offset(it.right, it.top), Offset(it.left, it.bottom), it.bottomRight) }.orEmpty()
+                val handle = corners.indexOfFirst { kotlin.math.hypot((it.x - clamped.x).toDouble(), (it.y - clamped.y).toDouble()) <= 44.dp.toPx() }
+                if (mode == "Seleccionar" && handle >= 0 && rect != null) {
+                    val opposite = when (handle) { 0 -> rect.bottomRight; 1 -> rect.bottomLeft; 2 -> Offset(rect.right, rect.top); else -> rect.topLeft }
+                    movingSelection = false
+                    start = opposite
+                    end = clamped
+                } else {
+                    movingSelection = mode == "Seleccionar" && rect?.contains(clamped) == true
+                    start = if (movingSelection) null else clamped
+                    end = if (movingSelection) null else clamped
+                }
+            },
+            onDrag = { change, _ ->
+                change.consume()
+                val point = clampToPage(change.position)
+                if (movingSelection) {
+                    selectionAtStart?.let { original ->
+                        val nextLeft = (original.left + (point.x - gestureOrigin.x) / pageWidth).coerceIn(0f, 1f - original.width)
+                        val nextTop = (original.top + (point.y - gestureOrigin.y) / pageHeight).coerceIn(0f, 1f - original.height)
+                        onCapture(original.copy(left = nextLeft, top = nextTop))
+                    }
+                } else end = point
+            },
+            onDragEnd = {
+                val first = start
+                val last = end
+                if (!movingSelection && first != null && last != null) {
+                    val left = (minOf(first.x, last.x) - pageLeft) / pageWidth
+                    val top = (minOf(first.y, last.y) - pageTop) / pageHeight
+                    val width = kotlin.math.abs(first.x - last.x) / pageWidth
+                    val height = kotlin.math.abs(first.y - last.y) / pageHeight
+                    if (width > .004f && height > .004f) onCapture(CaptureSelection(left, top, width, height))
+                }
+                start = null
+                end = null
+                movingSelection = false
+            },
+        )
+    }
+    Canvas(modifier.then(gestureModifier)) {
+        val fitScale = minOf(size.width / bitmapWidth.toFloat(), size.height / bitmapHeight.toFloat())
+        val pageWidth = bitmapWidth * fitScale
+        val pageHeight = bitmapHeight * fitScale
+        val pageLeft = (size.width - pageWidth) / 2f
+        val pageTop = (size.height - pageHeight) / 2f
+        val shade = Color.Black.copy(alpha = .28f)
+        drawRect(shade, topLeft = Offset.Zero, size = androidx.compose.ui.geometry.Size(size.width, pageTop))
+        drawRect(shade, topLeft = Offset(0f, pageTop + pageHeight), size = androidx.compose.ui.geometry.Size(size.width, (size.height - pageTop - pageHeight).coerceAtLeast(0f)))
+        drawRect(shade, topLeft = Offset(0f, pageTop), size = androidx.compose.ui.geometry.Size(pageLeft, pageHeight))
+        drawRect(shade, topLeft = Offset(pageLeft + pageWidth, pageTop), size = androidx.compose.ui.geometry.Size((size.width - pageLeft - pageWidth).coerceAtLeast(0f), pageHeight))
+        val first = start
+        val last = end
+        val rect = if (first != null && last != null) {
+            Rect(minOf(first.x, last.x), minOf(first.y, last.y), maxOf(first.x, last.x), maxOf(first.y, last.y))
+        } else selection?.let {
+            Rect(
+                pageLeft + it.left * pageWidth,
+                pageTop + it.top * pageHeight,
+                pageLeft + (it.left + it.width) * pageWidth,
+                pageTop + (it.top + it.height) * pageHeight,
+            )
+        }
+        if (rect != null) {
+            val left = rect.left
+            val top = rect.top
+            val right = rect.right
+            val bottom = rect.bottom
+            drawRect(Color.Black.copy(alpha = .42f), topLeft = Offset(pageLeft, pageTop), size = androidx.compose.ui.geometry.Size(pageWidth, (top - pageTop).coerceAtLeast(0f)))
+            drawRect(Color.Black.copy(alpha = .42f), topLeft = Offset(pageLeft, bottom), size = androidx.compose.ui.geometry.Size(pageWidth, (pageTop + pageHeight - bottom).coerceAtLeast(0f)))
+            drawRect(Color.Black.copy(alpha = .42f), topLeft = Offset(pageLeft, top), size = androidx.compose.ui.geometry.Size((left - pageLeft).coerceAtLeast(0f), (bottom - top).coerceAtLeast(0f)))
+            drawRect(Color.Black.copy(alpha = .42f), topLeft = Offset(right, top), size = androidx.compose.ui.geometry.Size((pageLeft + pageWidth - right).coerceAtLeast(0f), (bottom - top).coerceAtLeast(0f)))
+            drawRect(primary, topLeft = rect.topLeft, size = rect.size, style = Stroke(width = 2.dp.toPx()))
+            listOf(rect.topLeft, Offset(rect.right, rect.top), Offset(rect.left, rect.bottom), rect.bottomRight).forEach { handle ->
+                drawCircle(Color.White, radius = 7.dp.toPx(), center = handle)
+                drawCircle(primary, radius = 5.dp.toPx(), center = handle)
+            }
+        }
+    }
+}
 data class CaptureSelection(val left: Float, val top: Float, val width: Float, val height: Float)
 private fun cropCapture(bitmap: Bitmap, selection: CaptureSelection): Bitmap? = runCatching { val left = (selection.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1); val top = (selection.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1); val width = (selection.width * bitmap.width).toInt().coerceIn(1, bitmap.width - left); val height = (selection.height * bitmap.height).toInt().coerceIn(1, bitmap.height - top); Bitmap.createBitmap(bitmap, left, top, width, height) }.getOrNull()
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawAnnotation(annotation: AnnotationEntity, size: androidx.compose.ui.geometry.Size) { val points = annotationPoints(annotation.points).map { Offset(it.x * size.width, it.y * size.height) }; if (points.size > 1) drawPath(pointsToPath(points), Color(annotation.color.toInt()).copy(alpha = annotation.opacity), style = Stroke(width = annotation.strokeWidth * minOf(size.width, size.height), cap = StrokeCap.Round, join = StrokeJoin.Round)) }
@@ -470,6 +834,104 @@ private fun FlashcardEditorDialog(draft: FlashcardDraft, dismiss: () -> Unit, sa
     )
 }
 
+@Composable
+private fun FlashcardJsonScreen(dismiss: () -> Unit, importText: (String) -> Unit) {
+    var raw by rememberSaveable { mutableStateOf("") }
+    var previewIndex by rememberSaveable { mutableIntStateOf(0) }
+    val parsed = remember(raw) { runCatching { FlashcardPort.parse(raw) } }
+    val decks = parsed.getOrNull()
+    val cards = decks?.flatMap { it.cards }.orEmpty()
+    val valid = parsed.isSuccess && cards.isNotEmpty()
+    val safeIndex = previewIndex.coerceIn(0, (cards.lastIndex).coerceAtLeast(0))
+    val preview = cards.getOrNull(safeIndex)
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Crear flashcards desde JSON") },
+                navigationIcon = { IconButton(dismiss) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Volver") } },
+            )
+        },
+        bottomBar = {
+            Surface(color = OpenTexColor.Surface, tonalElevation = 3.dp) {
+                Button(
+                    onClick = { importText(raw); dismiss() },
+                    enabled = valid,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = OpenTexSpacing.Lg, vertical = OpenTexSpacing.Sm),
+                ) {
+                    Icon(Icons.Outlined.Save, null)
+                    Spacer(Modifier.width(OpenTexSpacing.Sm))
+                    Text("Guardar ${cards.size} tarjetas")
+                }
+            }
+        },
+    ) { padding ->
+        Column(
+            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(OpenTexSpacing.Lg),
+            verticalArrangement = Arrangement.spacedBy(OpenTexSpacing.Md),
+        ) {
+            Text("Pega un objeto, una lista de tarjetas o el JSON exportado por OpenTex.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            OutlinedTextField(
+                value = raw,
+                onValueChange = { raw = it; previewIndex = 0 },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Editor JSON") },
+                placeholder = { Text("{ \"front\": \"Pregunta\", \"back\": \"Respuesta\" }") },
+                minLines = 10,
+                maxLines = 18,
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            )
+            when {
+                raw.isBlank() -> Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+                    Text("La vista previa aparecerá cuando pegues un JSON.", Modifier.padding(OpenTexSpacing.Md), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                !valid -> Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+                    Row(Modifier.padding(OpenTexSpacing.Md), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.ErrorOutline, null, tint = MaterialTheme.colorScheme.error)
+                        Spacer(Modifier.width(OpenTexSpacing.Sm))
+                        Text(parsed.exceptionOrNull()?.message ?: "El JSON no contiene tarjetas válidas.", color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                else -> Surface(color = OpenTexColor.Success.copy(alpha = .12f), shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+                    Row(Modifier.padding(OpenTexSpacing.Md), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.CheckCircle, null, tint = OpenTexColor.Success, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(OpenTexSpacing.Sm))
+                        Text("JSON válido · ${cards.size} tarjetas · ${decks?.size ?: 0} mazos", style = MaterialTheme.typography.labelLarge, color = OpenTexColor.Success)
+                    }
+                }
+            }
+            Text("Vista previa", style = MaterialTheme.typography.titleMedium)
+            if (preview != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("${safeIndex + 1} / ${cards.size}", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                    IconButton(onClick = { previewIndex = (safeIndex - 1).coerceAtLeast(0) }, enabled = safeIndex > 0) { Icon(Icons.Outlined.ChevronLeft, "Tarjeta anterior") }
+                    IconButton(onClick = { previewIndex = (safeIndex + 1).coerceAtMost(cards.lastIndex) }, enabled = safeIndex < cards.lastIndex) { Icon(Icons.Outlined.ChevronRight, "Tarjeta siguiente") }
+                }
+                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(OpenTexSpacing.Lg), verticalArrangement = Arrangement.spacedBy(OpenTexSpacing.Md)) {
+                        Text("ANVERSO", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        Text(preview.frontLatex ?: preview.front, style = MaterialTheme.typography.titleMedium)
+                        HorizontalDivider()
+                        Text("REVERSO", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.tertiary)
+                        Text(preview.backLatex ?: preview.back, style = MaterialTheme.typography.bodyLarge)
+                        preview.explanation?.takeIf(String::isNotBlank)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    }
+                }
+            } else {
+                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(OpenTexSpacing.Lg)) {
+                        Text("ANVERSO", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        Text("¿Qué quieres recordar?", style = MaterialTheme.typography.titleMedium)
+                        HorizontalDivider(Modifier.padding(vertical = OpenTexSpacing.Md))
+                        Text("REVERSO", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.tertiary)
+                        Text("La respuesta aparecerá aquí.", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            Spacer(Modifier.height(OpenTexSpacing.Md))
+        }
+    }
+}
+
 private fun optionsToLines(options: String?, correct: String?): String {
     if (options.isNullOrBlank()) return ""
     val labels = FlashcardPort.options(FlashcardEntity(deckId = 0, frontText = "", options = options, correctOptionIds = correct))
@@ -500,16 +962,21 @@ private fun ReaderNotes(
     val capturesById = remember(captures) { captures.associateBy { it.id } }
     Column(modifier.fillMaxSize()) {
         TabRow(tab, containerColor = Color.Transparent) {
-            listOf("Notas", "Resumen", "Índice").forEachIndexed { index, label ->
+            listOf("Notas", "Post-it", "Resumen", "Índice").forEachIndexed { index, label ->
                 Tab(selected = tab == index, onClick = { tab = index }, text = { Text(label) })
             }
         }
         when (tab) {
-            0 -> NotesList(notes.sortedBy { it.pageNumber }, capturesById, Modifier.weight(1f), { createNote(page) }, editNote, deleteNote, goToPage)
+            0 -> NotesList(notes.filter { it.type != "reminder" && it.type != "summary" }.sortedBy { it.pageNumber }, capturesById, Modifier.weight(1f), { createNote(page) }, editNote, deleteNote, goToPage, "Notas")
             1 -> {
+                val postIts = notes.filter { it.type == "reminder" }.sortedBy { it.pageNumber }
+                if (postIts.isEmpty()) NotesEmpty("Sin post-it", "Crea un post-it desde el lector para recordar una idea importante.", Modifier.weight(1f))
+                else NotesList(postIts, capturesById, Modifier.weight(1f), { createNote(page) }, editNote, deleteNote, goToPage, "Post-it")
+            }
+            2 -> {
                 val summaries = notes.filter { it.type == "summary" }.sortedBy { it.pageNumber }
                 if (summaries.isEmpty()) NotesEmpty("Sin resúmenes", "Crea una nota con el tipo Resumen para condensar las ideas del documento.", Modifier.weight(1f))
-                else NotesList(summaries, capturesById, Modifier.weight(1f), { createNote(page) }, editNote, deleteNote, goToPage)
+                else NotesList(summaries, capturesById, Modifier.weight(1f), { createNote(page) }, editNote, deleteNote, goToPage, "Resúmenes")
             }
             else -> DocumentIndex(notes, captures, Modifier.weight(1f), goToPage)
         }
@@ -517,7 +984,7 @@ private fun ReaderNotes(
 }
 
 @Composable
-private fun NotesList(notes: List<NoteEntity>, capturesById: Map<Long, CaptureEntity>, modifier: Modifier, createNote: () -> Unit, editNote: (NoteEntity) -> Unit, deleteNote: (Long) -> Unit, goToPage: (Int) -> Unit) {
+private fun NotesList(notes: List<NoteEntity>, capturesById: Map<Long, CaptureEntity>, modifier: Modifier, createNote: () -> Unit, editNote: (NoteEntity) -> Unit, deleteNote: (Long) -> Unit, goToPage: (Int) -> Unit, title: String) {
     if (notes.isEmpty()) {
         NotesEmpty("Sin notas en este documento", "Usa la herramienta Nota o crea una desde una captura.", modifier)
         return
@@ -525,7 +992,7 @@ private fun NotesList(notes: List<NoteEntity>, capturesById: Map<Long, CaptureEn
     LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = OpenTexSpacing.Lg), verticalArrangement = Arrangement.spacedBy(OpenTexSpacing.Md)) {
         item(key = "header") {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                SectionTitle("Notas", "${notes.size}", Modifier.weight(1f))
+                SectionTitle(title, "${notes.size}", Modifier.weight(1f))
                 IconButton(onClick = createNote) { Icon(Icons.Outlined.Add, "Añadir nota") }
             }
         }
@@ -629,7 +1096,7 @@ private fun NoteEditorDialog(draft: NoteDraft, dismiss: () -> Unit, save: (NoteD
         text = {
             Column {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(OpenTexSpacing.Sm)) {
-                    listOf("normal" to "Nota", "reminder" to "Recordatorio", "summary" to "Resumen").forEach { (value, label) ->
+                    listOf("normal" to "Nota", "reminder" to "Post-it", "summary" to "Resumen").forEach { (value, label) ->
                         FilterChip(selected = type == value, onClick = { type = value }, label = { Text(label) })
                     }
                 }
@@ -698,7 +1165,10 @@ private fun renderPdfPage(context: android.content.Context, uri: String, pageInd
             val ratio = minOf(metrics.widthPixels * 2f / page.width, metrics.heightPixels * 2f / page.height, 3f)
             val width = (page.width * ratio).roundToInt().coerceAtLeast(1)
             val height = (page.height * ratio).roundToInt().coerceAtLeast(1)
-            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { page.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) }
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bitmap ->
+                android.graphics.Canvas(bitmap).drawColor(android.graphics.Color.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            }
         } finally {
             page.close()
         }

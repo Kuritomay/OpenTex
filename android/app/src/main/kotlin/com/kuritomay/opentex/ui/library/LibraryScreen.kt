@@ -37,12 +37,14 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
@@ -83,6 +85,9 @@ fun LibraryScreen(
     onDocumentMenu: (DocumentEntity) -> Unit,
     onImport: () -> Unit,
     query: String = "",
+    folderAlbumsExist: Boolean = false,
+    openAlbums: () -> Unit = {},
+    recentDocuments: List<DocumentEntity> = emptyList(),
 ) {
     var selectedFilter by rememberSaveable { mutableStateOf(LibraryFilter.All) }
     val filteredDocuments = remember(documents, selectedFilter, query) {
@@ -94,8 +99,9 @@ fun LibraryScreen(
 
     Column(modifier.fillMaxSize()) {
         if (tabs.isNotEmpty()) OpenTabs(tabs, open, closeTab)
+        recentDocuments.firstOrNull()?.let { ContinueReadingCard(it, open, Modifier.padding(horizontal = OpenTexSpacing.Lg, vertical = OpenTexSpacing.Sm)) }
         if (documents.isEmpty()) {
-            LibraryEmptyState(Modifier.weight(1f), onImport)
+            LibraryEmptyState(Modifier.weight(1f), onImport, folderAlbumsExist, openAlbums)
         } else {
             LibraryFilterRow(selectedFilter, { selectedFilter = it })
             SectionTitle(
@@ -112,6 +118,26 @@ fun LibraryScreen(
             } else {
                 DocumentGrid(filteredDocuments, Modifier.weight(1f), open, onDocumentMenu)
             }
+        }
+    }
+}
+
+@Composable
+private fun ContinueReadingCard(document: DocumentEntity, open: (DocumentEntity) -> Unit, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier.fillMaxWidth().clickable { open(document) },
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = MaterialTheme.shapes.medium,
+    ) {
+        Row(Modifier.padding(OpenTexSpacing.Md), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.History, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+            Spacer(Modifier.width(OpenTexSpacing.Md))
+            Column(Modifier.weight(1f)) {
+                Text("Continuar leyendo", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                Text(document.alias ?: document.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Página ${document.currentPage + 1} · ${(document.progress * 100).roundToInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Icon(Icons.Outlined.MenuBook, contentDescription = "Abrir documento", tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -234,7 +260,7 @@ fun DocumentGrid(
 fun DocumentGridItem(document: DocumentEntity, open: (DocumentEntity) -> Unit, addToAlbum: (DocumentEntity) -> Unit) {
     Column(
         Modifier.combinedClickable(onClick = { open(document) }, onLongClick = { addToAlbum(document) })
-            .semantics { contentDescription = "Abrir ${document.name}. Mantén pulsado para añadir a un álbum." },
+            .semantics { contentDescription = "Abrir ${document.name}. Mantén pulsado para ver más opciones." },
     ) {
         DocumentCover(document, Modifier.fillMaxWidth())
         Spacer(Modifier.height(OpenTexSpacing.Sm))
@@ -301,16 +327,17 @@ fun LibraryLoading(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun LibraryEmptyState(modifier: Modifier, onImport: () -> Unit) {
+private fun LibraryEmptyState(modifier: Modifier, onImport: () -> Unit, folderAlbumsExist: Boolean, openAlbums: () -> Unit) {
     Box(modifier.fillMaxSize().padding(OpenTexSpacing.Xxxl), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(Icons.AutoMirrored.Outlined.MenuBook, contentDescription = null, modifier = Modifier.size(44.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(OpenTexSpacing.Lg))
-            Text("Tu biblioteca está vacía", style = MaterialTheme.typography.titleLarge)
+            Text(if (folderAlbumsExist) "Tus carpetas están en álbumes" else "Tu biblioteca está vacía", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(OpenTexSpacing.Sm))
-            Text("Añade un documento para comenzar.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(if (folderAlbumsExist) "Los documentos importados por carpeta se guardan en Colecciones." else "Añade un documento para comenzar.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(OpenTexSpacing.Xl))
-            androidx.compose.material3.FilledTonalButton(onClick = onImport) { Text("Abrir documento") }
+            if (folderAlbumsExist) androidx.compose.material3.FilledTonalButton(onClick = openAlbums) { Text("Ver álbumes") }
+            else androidx.compose.material3.FilledTonalButton(onClick = onImport) { Text("Abrir documento") }
         }
     }
 }
