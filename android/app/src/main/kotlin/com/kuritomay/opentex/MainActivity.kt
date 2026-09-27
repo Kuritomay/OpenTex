@@ -713,6 +713,7 @@ private fun CaptureSelector(bitmapWidth: Int, bitmapHeight: Int, selection: Capt
                 movingSelection = false
             },
         )
+        }
     }
     Canvas(modifier.then(gestureModifier)) {
         val fitScale = minOf(size.width / bitmapWidth.toFloat(), size.height / bitmapHeight.toFloat())
@@ -834,6 +835,7 @@ private fun FlashcardEditorDialog(draft: FlashcardDraft, dismiss: () -> Unit, sa
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FlashcardJsonScreen(dismiss: () -> Unit, importText: (String) -> Unit) {
     var raw by rememberSaveable { mutableStateOf("") }
@@ -848,7 +850,7 @@ private fun FlashcardJsonScreen(dismiss: () -> Unit, importText: (String) -> Uni
         topBar = {
             TopAppBar(
                 title = { Text("Crear flashcards desde JSON") },
-                navigationIcon = { IconButton(dismiss) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Volver") } },
+                navigationIcon = { IconButton(dismiss) { Icon(Icons.Outlined.ArrowBack, "Volver") } },
             )
         },
         bottomBar = {
